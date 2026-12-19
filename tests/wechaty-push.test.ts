@@ -1,7 +1,7 @@
 import config from "config";
 import { Contact, Friendship, log, Message, Room, RoomInvitation, Wechaty } from "wechaty";
 import { prepareSingedOnBot } from "./wechaty-common.js";
-import { isContactId } from "../src/padlocal/utils/is-type.js";
+// Historical live test; see wechaty-common.ts for the explicit opt-in guard.
 import * as PUPPET from "wechaty-puppet";
 
 const LOGPRE = "TestBot";
@@ -133,7 +133,7 @@ test(
 
       try {
         let to;
-        if (isContactId(forwardTo)) {
+        if (!/@(?:im\.)?chatroom$/.test(forwardTo)) {
           to = await bot.Contact.find({ id: forwardTo });
         } else {
           to = await bot.Room.find({ id: forwardTo });

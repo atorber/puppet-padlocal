@@ -2,10 +2,14 @@ import { Contact, log, Wechaty, WechatyBuilder, ScanStatus } from "wechaty";
 import config from "config";
 import PuppetPadlocal from "../src/puppet-padlocal.js";
 
-// log.level("silly");
+// Historical live tests can send messages, change profiles, and delete contacts.
+// They are excluded from the normal build and require an explicit manual opt-in.
+if (process.env.RUN_LIVE_WECHAT_TESTS !== "1") {
+  throw new Error("Live WeChat tests require RUN_LIVE_WECHAT_TESTS=1 and a reviewed test configuration");
+}
 
 export function createBot(): Wechaty {
-  const token: string = config.get("padLocal.token");
+  const token = process.env.WECHATY_PUPPET_PADLOCAL_TOKEN;
   const puppet = new PuppetPadlocal({
     token,
   });

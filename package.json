@@ -1,7 +1,7 @@
 {
   "name": "wechaty-puppet-padlocal",
   "version": "1.20.1",
-  "description": "Puppet PadLocal for Wechaty",
+  "description": "Wechaty Puppet adapter for the agent-wechat native daemon",
   "type": "module",
   "exports": {
     ".": {
@@ -11,31 +11,33 @@
   },
   "typings": "./dist/esm/src/mod.d.ts",
   "engines": {
-    "node": ">= 16",
+    "node": ">=24.16",
     "npm": ">=7"
   },
   "files": [
     "bin/",
     "dist/",
-    "src/"
+    "src/",
+    "scripts/install-native.mjs"
   ],
   "scripts": {
     "clean": "shx rm -fr dist/*",
-    "dist": "npm-run-all clean build dist:commonjs",
+    "dist": "npm run clean && npm run build && npm run dist:commonjs",
     "build": "tsc && tsc -p tsconfig.cjs.json",
     "dist:commonjs": "jq -n \"{ type: \\\"commonjs\\\" }\" > dist/cjs/package.json",
-    "lint": "npm-run-all lint:es lint:ts lint:md",
+    "lint": "npm run lint:es && npm run lint:ts && npm run lint:md",
     "lint:md": "markdownlint README.md",
     "lint:ts": "tsc --isolatedModules --noEmit",
-    "lint:es": "eslint \"src/**/*.ts\" \"tests/**/*.test.ts\" --ignore-pattern tests/fixtures/",
-    "test": "npm-run-all lint",
+    "lint:es": "eslint \"src/**/*.ts\" \"tests/agent/**/*.ts\"",
+    "test": "npm run lint",
     "test:pack": "bash -x scripts/npm-pack-testing.sh",
-    "test:unit": "jest",
+    "test:unit": "npm run build && node --test dist/esm/tests/agent/*.test.js",
     "coverage": "jest --coverage",
     "generate-package-json": "bash ./scripts/generate-package-json.sh",
-    "prepare": "npm-run-all dist",
+    "prepare": "npm run dist",
+    "postinstall": "node scripts/install-native.mjs",
     "serve": "tsc-watch",
-    "demo": "cross-env NODE_OPTIONS=\"--no-warnings --loader=ts-node/esm\" node examples/demo.ts"
+    "demo": "tsx examples/demo.ts"
   },
   "repository": {
     "type": "git",
@@ -64,14 +66,13 @@
     "@chatie/eslint-config": "^1.0.4",
     "@chatie/git-scripts": "^0.6.2",
     "@chatie/semver": "^0.4.7",
-    "@chatie/tsconfig": "^4.6.2",
-    "@types/fs-extra": "^9.0.13",
+    "typescript": "5.4.5",
+    "@types/config": "0.0.41",
+    "@types/node": "^24.0.0",
+    "@types/pngjs": "^6.0.5",
     "@types/jest": "^27.4.0",
-    "@types/lru-cache": "^5.1.1",
     "@types/normalize-package-data": "^2.4.1",
     "@types/qrcode-terminal": "^0.12.0",
-    "@types/quick-lru": "^3.0.0",
-    "@types/xml2js": "^0.4.9",
     "config": "^3.3.7",
     "jest": "^28.0.2",
     "jest-ts-webcompat-resolver": "^1.0.0",
@@ -82,6 +83,8 @@
     "shx": "^0.3.4",
     "ts-jest": "^28.0.0-next.1",
     "tsc-watch": "^4.6.0",
+    "tsx": "^4.20.0",
+    "type-fest": "^4.41.0",
     "tstest": "^1.0.1",
     "wechaty": "^1.19.10"
   },
@@ -89,18 +92,12 @@
     "wechaty-puppet": "^1.19.6"
   },
   "dependencies": {
-    "@types/config": "0.0.41",
     "@types/node-cleanup": "^2.1.2",
-    "fast-xml-parser": "^3.17.6",
     "file-box": "^1.4.14",
-    "flash-store": "^1.0.6",
-    "fs-extra": "^10.0.0",
-    "lru-cache": "^6.0.0",
     "node-cleanup": "^2.1.2",
-    "padlocal-client-ts": "^0.5.3",
-    "quick-lru": "^6.0.2",
-    "state-switch": "^1.6.3",
-    "xml2js": "^0.4.23"
+    "@agent-wechat/cli": "4.11.0",
+    "jsqr": "^1.4.0",
+    "pngjs": "^7.0.0"
   },
   "publishConfig": {
     "access": "public",
