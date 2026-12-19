@@ -53,7 +53,7 @@ Wechaty 自身的启动超时不会中断这一过程：登录成功后仍会发
 | `dataDir` | `$XDG_DATA_HOME/agent-wechat`，否则 `~/.local/share/agent-wechat` |
 | `token` | 显式参数优先，其次兼容环境变量 `WECHATY_PUPPET_PADLOCAL_TOKEN`，最后读取 `dataDir/api-token` |
 | `accountId` | 未指定时使用 daemon 返回的首个账号 |
-| `autoStart` | `true`；连接本机 HTTP daemon 失败时尝试安装并启动 |
+| `autoStart` | `true`；连接本机 HTTP daemon 失败时尝试安装并启动，并在 Puppet 停止时自动关闭该服务 |
 | `timeoutMs` | 每次登录尝试的等待上限以及后续 HTTP / 操作请求超时 `300000`（登录超时后自动换新码重试），单位毫秒 |
 | `pollIntervalMs` | 登录状态轮询间隔 `1000`，事件与操作轮询间隔 `500`，单位毫秒 |
 | `login` | `auto`；账号未登录时本机用 `wx auth login`，其余情况用 HTTP 登录，两者都发出 `scan` 事件。也可设为 `cli` 或 `http` |
@@ -71,7 +71,9 @@ const puppet = new PuppetPadlocal({
 远程 endpoint 不会触发本机 daemon 自动启动，需要自行启动远端服务并提供可用 token。
 不要将 token 提交到代码仓库或打印到日志。
 
-`bot.stop()` 会停止该 Puppet 的连接和事件订阅，**不会关闭共享 daemon**。
+`bot.stop()`（或收到 `SIGINT` / `SIGTERM` 优雅退出）会停止该 Puppet 的连接和事件订阅；
+如果本机 daemon 是本次启动时由 Puppet 自动拉起的，会一并关闭该 daemon（不会退出微信登录状态）；
+如果启动时 `wx` daemon 已经在运行，则不会关闭它。
 这与主动 `logout()` 的账号退出操作不同。多个账号不会合并为同一个 Wechaty 身份；
 需要选择特定账号时传入 `accountId`。
 

@@ -83,6 +83,8 @@ class PuppetPadlocal extends PUPPET.Puppet {
   public static override readonly VERSION = VERSION;
   public static log = PUPPET.log;
   private _client?: AgentClient;
+  private bootstrapRunner: typeof bootstrapAgent = bootstrapAgent;
+  private stopManagedDaemon?: () => Promise<void>;
   private controller?: AbortController;
   private startup?: Promise<void>;
   private eventLoop?: Promise<void>;
@@ -107,6 +109,17 @@ class PuppetPadlocal extends PUPPET.Puppet {
   private stopHeartbeat(): void {
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.heartbeat = undefined;
+  }
+
+  private async stopAutoStartedDaemon(): Promise<void> {
+    const stop = this.stopManagedDaemon;
+    this.stopManagedDaemon = undefined;
+    if (!stop) return;
+    try {
+      await stop();
+    } catch (error) {
+      PUPPET.log.warn("PuppetPadlocal", "Failed to stop auto-started agent-wechat daemon: %s", error instanceof Error ? error.message : String(error));
+    }
   }
 
   private clearRoomMemberNames(roomId: string): void {
@@ -138,13 +151,17 @@ class PuppetPadlocal extends PUPPET.Puppet {
 
   private async runStartup(controller: AbortController): Promise<void> {
     try {
-      const result = await bootstrapAgent(this.options, {
+      const result = await this.bootstrapRunner(this.options, {
         onScan: scan => {
           const status = { cancelled: PUPPET.types.ScanStatus.Cancel, confirmed: PUPPET.types.ScanStatus.Confirmed, scanned: PUPPET.types.ScanStatus.Scanned, timeout: PUPPET.types.ScanStatus.Timeout, waiting: PUPPET.types.ScanStatus.Waiting }[scan.status];
           this.emit("scan", { qrcode: scan.qrcode, status });
         },
       }, controller.signal);
-      if (controller.signal.aborted) return;
+      this.stopManagedDaemon = result.stopDaemon;
+      if (controller.signal.aborted) {
+        await this.stopAutoStartedDaemon();
+        return;
+      }
       this._client = new AgentClient({ accountId: result.accountId, baseUrl: result.baseUrl, pollIntervalMs: this.options.pollIntervalMs, signal: controller.signal, timeoutMs: this.options.timeoutMs, token: result.token });
       const username = result.account.ownUsername;
       if (!username) throw new Error("agent-wechat: authenticated account has no ownUsername");
@@ -157,6 +174,7 @@ class PuppetPadlocal extends PUPPET.Puppet {
       this.emit("ready", { data: "agent-wechat ready" });
     } catch (error) {
       this.stopHeartbeat();
+      await this.stopAutoStartedDaemon();
       if (!controller.signal.aborted) {
         this._client = undefined;
         this.emit("error", { data: error instanceof Error ? error.message : String(error) });
@@ -181,6 +199,7 @@ class PuppetPadlocal extends PUPPET.Puppet {
     this.startup = undefined;
     await this.eventLoop;
     this.eventLoop = undefined;
+    await this.stopAutoStartedDaemon();
     this.controller = undefined;
     this._client = undefined;
     this.__currentUserId = undefined;

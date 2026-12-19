@@ -19,7 +19,7 @@ bot
   .on("message", message => log.info("Demo", message.toString()))
   .on("error", error => log.error("Demo", error));
 
-// Stop detaches this Puppet; the shared agent-wechat daemon remains running.
+// Stop detaches this Puppet and stops the local daemon only if this process auto-started it.
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
     void bot.stop().then(() => process.exit(0), error => {

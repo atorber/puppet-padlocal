@@ -413,3 +413,108 @@ void test("AgentApiError is preserved for non-fallback 404 contacts", async() =>
   const bot = puppet(api);
   await assert.rejects(bot.contactRawPayload("missing"), error => error instanceof AgentApiError && error.status === 404);
 });
+
+void test("onStop stops an auto-started daemon once and swallows stop errors", async() => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async(_input, init) => new Promise<Response>((_resolve, reject) => {
+    init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+  });
+  try {
+    let stopCalls = 0;
+    const bot = new PuppetPadlocal({ endpoint: "http://127.0.0.1:18000", token: "synthetic" });
+    Reflect.set(bot, "bootstrapRunner", async() => ({
+      account: { authenticated: true, connection: "online", id: "acc", ownUsername: "wxid_self" },
+      accountId: "acc",
+      baseUrl: "http://127.0.0.1:18000",
+      dataDir: "/test/data",
+      eventCursor: "0",
+      startedDaemon: true,
+      stopDaemon: async() => { stopCalls++; throw new Error("stop failed"); },
+      token: "synthetic",
+    }));
+    await bot.onStart();
+    await Reflect.get(bot, "startup");
+    await bot.onStop();
+    await bot.onStop();
+    assert.equal(stopCalls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+void test("onStop never stops a pre-existing daemon", async() => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async(_input, init) => new Promise<Response>((_resolve, reject) => {
+    init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+  });
+  try {
+    const bot = new PuppetPadlocal({ endpoint: "http://127.0.0.1:18000", token: "synthetic" });
+    Reflect.set(bot, "bootstrapRunner", async() => ({
+      account: { authenticated: true, connection: "online", id: "acc", ownUsername: "wxid_self" },
+      accountId: "acc",
+      baseUrl: "http://127.0.0.1:18000",
+      dataDir: "/test/data",
+      eventCursor: "0",
+      startedDaemon: false,
+      token: "synthetic",
+    }));
+    await bot.onStart();
+    await Reflect.get(bot, "startup");
+    await bot.onStop();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+void test("post-bootstrap failure stops an auto-started daemon before emitting error", async() => {
+  const events: string[] = [];
+  let stopCalls = 0;
+  const bot = new PuppetPadlocal({ endpoint: "http://127.0.0.1:18000", token: "synthetic" });
+  bot.on("error", () => { events.push("error"); });
+  Reflect.set(bot, "bootstrapRunner", async() => ({
+    account: { authenticated: true, connection: "online", id: "acc" },
+    accountId: "acc",
+    baseUrl: "http://127.0.0.1:18000",
+    dataDir: "/test/data",
+    eventCursor: "0",
+    startedDaemon: true,
+    stopDaemon: async() => {
+      stopCalls++;
+      events.push("stop");
+    },
+    token: "synthetic",
+  }));
+  await bot.onStart();
+  await Reflect.get(bot, "startup");
+  assert.deepEqual(events, [ "stop", "error" ]);
+  await bot.onStop();
+  assert.equal(stopCalls, 1);
+});
+
+void test("onStop while waiting on QR scan stops an auto-started daemon cleanly", async() => {
+  let stopCalls = 0;
+  let scanned = false;
+  const bot = new PuppetPadlocal({ endpoint: "http://127.0.0.1:18000", token: "synthetic" });
+  bot.on("scan", () => { scanned = true; });
+  Reflect.set(bot, "bootstrapRunner", async(_options: unknown, callbacks: { onScan?: (scan: unknown) => void }, signal?: AbortSignal) => {
+    callbacks.onScan?.({ generation: 1, qrcode: "weixin://qr", status: "waiting" });
+    await new Promise<void>(resolve => {
+      signal?.addEventListener("abort", () => resolve(), { once: true });
+    });
+    return {
+      account: { authenticated: false, id: "acc" },
+      accountId: "acc",
+      baseUrl: "http://127.0.0.1:18000",
+      dataDir: "/test/data",
+      eventCursor: "0",
+      startedDaemon: true,
+      stopDaemon: async() => { stopCalls++; },
+      token: "synthetic",
+    };
+  });
+  await bot.onStart();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(scanned, true);
+  await bot.onStop();
+  assert.equal(stopCalls, 1);
+});

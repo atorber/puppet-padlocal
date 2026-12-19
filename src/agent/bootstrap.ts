@@ -49,6 +49,10 @@ export interface AgentBootstrapResult {
   account: BootstrapAccount
   /** Event log position captured before connect/login, so startup messages can be replayed. */
   eventCursor: string
+  /** True when this bootstrap auto-started the local daemon. */
+  startedDaemon: boolean
+  /** Idempotent shutdown handle for a daemon auto-started by this bootstrap. */
+  stopDaemon?: () => Promise<void>
 }
 interface BootstrapOperation {
   id: string
@@ -90,6 +94,7 @@ export interface BootstrapDependencies {
   readToken(path: string): Promise<string>
   resolveBinary(signal: AbortSignal): Promise<string>
   startDaemon(binary: string, args: string[], signal: AbortSignal): Promise<void>
+  stopDaemon(binary: string, args: string[], signal: AbortSignal): Promise<void>
   runCli(invocation: CliInvocation): Promise<CliResult>
   decodeQr(png: Uint8Array): Promise<string>
   /** Report progress that has no other channel, such as a login attempt being replaced. */
@@ -118,13 +123,18 @@ const CLI_OUTPUT_LIMIT = 256 * 1024;
 const CLI_WAIT_MARGIN_SECONDS = 45;
 /** A login attempt that ended before the phone confirmed it; a new QR code can replace it. */
 const RETRYABLE_LOGIN = [ "timeout", "expired", "rejected" ];
+const DAEMON_STOP_CLI_TIMEOUT_SECONDS = 8;
+const DAEMON_STOP_TIMEOUT_MS = 10_000;
 
 function aborted(signal: AbortSignal): void {
   if (signal.aborted) throw new AgentBootstrapError("aborted", "agent-wechat bootstrap was aborted");
 }
 
 async function bounded<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  aborted(signal);
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    aborted(signal);
+  }
   let listener: (() => void) | undefined;
   try {
     return await Promise.race([
@@ -185,6 +195,17 @@ async function startDaemon(binary: string, args: string[], signal: AbortSignal):
   });
 }
 
+async function stopDaemon(binary: string, args: string[], signal: AbortSignal): Promise<void> {
+  aborted(signal);
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(binary, args, { signal, stdio: "ignore" });
+    child.once("error", () => reject(new AgentBootstrapError("daemon_stop_failed", "Could not stop agent-wechat daemon")));
+    child.once("exit", code => code === 0
+      ? resolve()
+      : reject(new AgentBootstrapError("daemon_stop_failed", "agent-wechat daemon stop did not succeed")));
+  });
+}
+
 /** Run the `wx` CLI. An aborted signal kills the child, which never cancels its daemon login on its own. */
 async function runCli(invocation: CliInvocation): Promise<CliResult> {
   aborted(invocation.signal);
@@ -228,6 +249,7 @@ function defaults(): BootstrapDependencies {
     resolveBinary,
     runCli,
     startDaemon,
+    stopDaemon,
   };
 }
 
@@ -339,6 +361,7 @@ async function openSession(
   signal: AbortSignal,
   timeoutMs: number,
   interval: number,
+  onDaemonStarted: (stop: () => Promise<void>) => void,
 ): Promise<Session> {
   const resolvePath = (path: string): string => new URL(path.replace(/^\/+/, ""), url).href;
   const health = async(): Promise<boolean> => {
@@ -362,7 +385,28 @@ async function openSession(
     const binary = await bounded(deps.resolveBinary(signal), signal);
     // clap accepts SocketAddr here, so a hostname such as localhost must be normalized.
     const listenHost = url.hostname === "localhost" ? "127.0.0.1" : url.hostname;
-    await bounded(deps.startDaemon(binary, [ "--data-dir", dataDir, "--listen", `${listenHost}:${url.port || "80"}`, "daemon", "start" ], signal), signal);
+    const listen = `${listenHost}:${url.port || "80"}`;
+    const stopArgs = [ "--data-dir", dataDir, "--listen", listen, "daemon", "stop", "--timeout", String(DAEMON_STOP_CLI_TIMEOUT_SECONDS) ];
+    let stopPromise: Promise<void> | undefined;
+    const stop = (): Promise<void> => {
+      stopPromise ??= (async() => {
+        const scope = new AbortController();
+        const timer = setTimeout(() => scope.abort(), DAEMON_STOP_TIMEOUT_MS);
+        try {
+          await bounded(deps.stopDaemon(binary, stopArgs, scope.signal), scope.signal);
+        } finally {
+          clearTimeout(timer);
+        }
+      })();
+      return stopPromise;
+    };
+    try {
+      await bounded(deps.startDaemon(binary, [ "--data-dir", dataDir, "--listen", listen, "daemon", "start" ], signal), signal);
+    } catch (error) {
+      if (signal.aborted) onDaemonStarted(stop);
+      throw error;
+    }
+    onDaemonStarted(stop);
     while (!await health()) await pause(interval, signal);
   }
   const token = (options.token ?? deps.env["WECHATY_PUPPET_PADLOCAL_TOKEN"]
@@ -753,7 +797,10 @@ async function httpSignIn(
   }
 }
 
-/** Establish a daemon connection and authenticate one account. No daemon is stopped on completion. */
+/**
+ * Establish a daemon connection and authenticate one account. A local daemon auto-started by this
+ * call is stopped on failure or abort, and returned with an idempotent `stopDaemon` handle on success.
+ */
 export async function bootstrapAgent(
   options: AgentBootstrapOptions = {},
   callbacks: AgentBootstrapCallbacks = {},
@@ -775,6 +822,7 @@ export async function bootstrapAgent(
   let deadline = Date.now() + timeoutMs;
   let attempt: AbortController | undefined;
   let attemptTimer: ReturnType<typeof setTimeout> | undefined;
+  let managedStop: (() => Promise<void>) | undefined;
   active.addEventListener("abort", () => attempt?.abort(), { once: true });
   const stopTimers = (): void => {
     clearTimeout(startupTimer);
@@ -790,7 +838,7 @@ export async function bootstrapAgent(
   };
   const loginWindow: LoginWindow = { remainingMs: () => deadline - Date.now(), renew, signal: () => attempt?.signal ?? active, stop: stopTimers };
   try {
-    const session = await openSession(deps, options, baseUrl, url, dataDir, active, timeoutMs, interval);
+    const session = await openSession(deps, options, baseUrl, url, dataDir, active, timeoutMs, interval, stop => { managedStop = stop; });
     const list = record(await session.json("/v1/accounts"))["items"];
     if (!Array.isArray(list)) throw new AgentBootstrapError("invalid_response", "Invalid agent-wechat account list");
     let selected = options.accountId ? list.map(account).find(item => item.id === options.accountId) : list.length ? account(list[0]) : undefined;
@@ -803,15 +851,30 @@ export async function bootstrapAgent(
       loginWindow.stop();
       const current = account(await bounded(session.json(root), active));
       if (current.authenticated !== true) throw new AgentBootstrapError("not_authenticated", "agent-wechat operation completed without authentication");
-      return { account: current, accountId: current.id, baseUrl: session.baseUrl, dataDir, eventCursor, token: session.token };
+      return {
+        account: current,
+        accountId: current.id,
+        baseUrl: session.baseUrl,
+        dataDir,
+        eventCursor,
+        startedDaemon: Boolean(managedStop),
+        ...(managedStop ? { stopDaemon: managedStop } : {}),
+        token: session.token,
+      };
     };
-    if (selected.authenticated === true && selected.connection === "online") return authenticated();
+    if (selected.authenticated === true && selected.connection === "online") {
+      const result = await authenticated();
+      return result;
+    }
     if (selected.authenticated === true && selected.connection === "reconnecting") {
       while (selected.authenticated === true && selected.connection === "reconnecting") {
         await pause(interval, active);
         selected = account(await session.json(root));
       }
-      if (selected.authenticated === true && selected.connection === "online") return authenticated();
+      if (selected.authenticated === true && selected.connection === "online") {
+        const result = await authenticated();
+        return result;
+      }
     }
     const cliAllowed = mode === "cli" || (mode === "auto" && localUrl(url));
     const throughCli = async(): Promise<boolean> => {
@@ -830,12 +893,24 @@ export async function bootstrapAgent(
         window: loginWindow,
       });
     };
-    if (selected.authenticated !== true && await throughCli()) return authenticated();
+    if (selected.authenticated !== true && await throughCli()) {
+      const result = await authenticated();
+      return result;
+    }
     await httpSignIn(session, root, selected, selected.authenticated === true, callbacks, interval, throughCli, loginWindow);
-    return authenticated();
+    const result = await authenticated();
+    return result;
   } catch (error) {
-    if (state.timedOut) throw new AgentBootstrapError("timeout", "agent-wechat bootstrap timed out");
-    if (active.aborted) throw new AgentBootstrapError("aborted", "agent-wechat bootstrap was aborted");
+    stopTimers();
+    const timedOut = state.timedOut;
+    const wasAborted = active.aborted;
+    if (managedStop) {
+      await managedStop().catch(stopError => {
+        deps.notify(`agent-wechat: failed to stop auto-started daemon: ${stopError instanceof Error ? stopError.message : String(stopError)}`);
+      });
+    }
+    if (timedOut) throw new AgentBootstrapError("timeout", "agent-wechat bootstrap timed out");
+    if (wasAborted) throw new AgentBootstrapError("aborted", "agent-wechat bootstrap was aborted");
     if (error instanceof AgentBootstrapError && error.code === "aborted") throw new AgentBootstrapError("timeout", "agent-wechat bootstrap timed out");
     throw error;
   } finally {

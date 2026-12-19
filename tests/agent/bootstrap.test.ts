@@ -17,6 +17,7 @@ function fixture(handler: (path: string, init: BootstrapRequest) => BootstrapRes
   const calls: { init: BootstrapRequest; path: string }[] = [];
   const notes: string[] = [];
   const starts: { args: string[]; binary: string }[] = [];
+  const stops: { args: string[]; binary: string }[] = [];
   const reads: string[] = [];
   const deps: BootstrapDependencies = {
     decodeQr: async() => "weixin://synthetic-qr",
@@ -34,8 +35,9 @@ function fixture(handler: (path: string, init: BootstrapRequest) => BootstrapRes
     resolveBinary: async() => "/test/wx",
     runCli: async() => { throw new Error("Unexpected CLI invocation"); },
     startDaemon: async(binary, args) => { starts.push({ args, binary }); },
+    stopDaemon: async(binary, args) => { stops.push({ args, binary }); },
   };
-  return { calls, deps, notes, reads, starts };
+  return { calls, deps, notes, reads, starts, stops };
 }
 
 const authenticated = { authenticated: true, connection: "online", id: "first", ownUsername: "wxid_synthetic" };
@@ -177,6 +179,8 @@ void test("QR superseded response is retried via current operation rather than e
   let scans = 0;
   await bootstrapAgent({ login: "http", pollIntervalMs: 1 }, { onScan: () => { scans++; } }, undefined, f.deps);
   assert.equal(scans, 0);
+  // Pre-existing daemon was not started by us and must never be stopped.
+  assert.equal(f.stops.length, 0);
 });
 
 void test("failed connection does not claim authentication or leak server error payloads", async() => {
@@ -680,4 +684,102 @@ void test("an aborted bootstrap cancels a watched CLI login without reporting a 
   // The code was only reported as waiting; stopping the program is not the code expiring.
   assert.deepEqual(scans.map(({ status }) => status), [ "waiting" ]);
   assert.equal(f.calls.filter(call => call.init.method === "DELETE" && call.path.endsWith("/account-operations/op-1")).length, 1);
+  assert.equal(f.stops.length, 0);
+});
+
+void test("pre-existing running daemon reports startedDaemon false without a stop handle", async() => {
+  const f = fixture(connected);
+  const result = await bootstrapAgent({ dataDir: "/test/data", endpoint: "http://127.0.0.1:7000" }, {}, undefined, f.deps);
+  assert.equal(result.startedDaemon, false);
+  assert.equal(result.stopDaemon, undefined);
+  assert.equal(f.starts.length, 0);
+  assert.equal(f.stops.length, 0);
+});
+
+void test("auto-started local daemon returns an idempotent stop handle with matching listen args", async() => {
+  let probes = 0;
+  const f = fixture(path => path === "/health" && probes++ === 0 ? response({}, 503) : connected(path));
+  const result = await bootstrapAgent({ dataDir: "/test/data", endpoint: "http://127.0.0.1:7000" }, {}, undefined, f.deps);
+  assert.equal(result.startedDaemon, true);
+  assert.ok(result.stopDaemon);
+  assert.equal(f.stops.length, 0);
+  await Promise.all([ result.stopDaemon(), result.stopDaemon() ]);
+  await result.stopDaemon();
+  assert.deepEqual(f.stops, [
+    { args: [ "--data-dir", "/test/data", "--listen", "127.0.0.1:7000", "daemon", "stop", "--timeout", "8" ], binary: "/test/wx" },
+  ]);
+});
+
+void test("failure after auto-starting the daemon stops it and preserves the original error", async() => {
+  let probes = 0;
+  const tokenMissing = fixture(path => path === "/health" && probes++ === 0 ? response({}, 503) : response({ status: "ok" }));
+  tokenMissing.deps.readToken = async() => { throw new Error("missing"); };
+  await assert.rejects(bootstrapAgent({ dataDir: "/test/data", endpoint: "http://127.0.0.1:7000" }, {}, undefined, tokenMissing.deps), { code: "token_missing" });
+  assert.deepEqual(tokenMissing.stops, [
+    { args: [ "--data-dir", "/test/data", "--listen", "127.0.0.1:7000", "daemon", "stop", "--timeout", "8" ], binary: "/test/wx" },
+  ]);
+
+  let authProbes = 0;
+  const notAuthenticated = fixture(path => {
+    if (path === "/health") return authProbes++ === 0 ? response({}, 503) : response({ status: "ok" });
+    if (path === "/v1/accounts") return response({ items: [ authenticated ] });
+    if (path === "/v1/accounts/first") return response({ authenticated: false, id: "first" });
+    throw new Error(`Unexpected test route: ${path}`);
+  });
+  await assert.rejects(bootstrapAgent({ dataDir: "/test/data", endpoint: "http://127.0.0.1:7000" }, {}, undefined, notAuthenticated.deps), { code: "not_authenticated" });
+  assert.equal(notAuthenticated.stops.length, 1);
+});
+
+void test("aborting during QR login cancels the operation before stopping an auto-started daemon", async() => {
+  let probes = 0;
+  const events: string[] = [];
+  const f = fixture((path, init) => {
+    if (path === "/health") return probes++ === 0 ? response({}, 503) : response({ status: "ok" });
+    if (path === "/v1/accounts") return response({ items: [ { id: "first" } ] });
+    if (path.endsWith("/auth/login")) return response({ ...success, id: "op-1", result: { qrAvailable: true, qrGeneration: 1 }, state: "awaiting_scan" });
+    if (path.includes("/qr?")) return response({}, 200, "image/png");
+    if (path === "/v1/accounts/first/account-operations/op-1" && init.method === "DELETE") {
+      events.push("cancel");
+      return response({});
+    }
+    if (path === "/v1/accounts/first/account-operations/op-1") return response({ ...success, id: "op-1", result: { qrAvailable: true, qrGeneration: 1 }, state: "awaiting_scan" });
+    throw new Error(`Unexpected test route: ${path}`);
+  });
+  f.deps.stopDaemon = async(binary, args) => {
+    events.push("stop");
+    f.stops.push({ args, binary });
+  };
+  const scans: BootstrapScan[] = [];
+  const controller = new AbortController();
+  const pending = bootstrapAgent({ dataDir: "/test/data", endpoint: "http://127.0.0.1:7000", login: "http", pollIntervalMs: 5 }, { onScan: scan => { scans.push(scan); } }, controller.signal, f.deps);
+  await until(() => scans.length > 0);
+  controller.abort();
+  await assert.rejects(pending, { code: "aborted" });
+  assert.deepEqual(events, [ "cancel", "stop" ]);
+});
+
+void test("startDaemon failure skips stopDaemon unless bootstrap was aborted while starting", async() => {
+  const f1 = fixture(() => response({}, 503));
+  f1.deps.startDaemon = async() => { throw new AgentBootstrapError("daemon_start_failed", "failed"); };
+  await assert.rejects(bootstrapAgent({ dataDir: "/test/data", endpoint: "http://127.0.0.1:7000" }, {}, undefined, f1.deps), { code: "daemon_start_failed" });
+  assert.equal(f1.stops.length, 0);
+
+  const f2 = fixture(() => response({}, 503));
+  const controller = new AbortController();
+  f2.deps.startDaemon = async(_binary, _args, signal) => new Promise<void>((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(new AgentBootstrapError("aborted", "aborted")), { once: true });
+    controller.abort();
+  });
+  await assert.rejects(bootstrapAgent({ dataDir: "/test/data", endpoint: "http://127.0.0.1:7000" }, {}, controller.signal, f2.deps), { code: "aborted" });
+  assert.equal(f2.stops.length, 1);
+});
+
+void test("stopDaemon error during failed bootstrap notifies without masking the original error", async() => {
+  let probes = 0;
+  const f = fixture(path => path === "/health" && probes++ === 0 ? response({}, 503) : response({ status: "ok" }));
+  f.deps.readToken = async() => { throw new Error("missing"); };
+  f.deps.stopDaemon = async() => { throw new AgentBootstrapError("daemon_stop_failed", "stop boom"); };
+  await assert.rejects(bootstrapAgent({ dataDir: "/test/data", endpoint: "http://127.0.0.1:7000" }, {}, undefined, f.deps), { code: "token_missing" });
+  assert.equal(f.notes.length, 1);
+  assert.ok(f.notes[0]?.includes("stop boom"));
 });
